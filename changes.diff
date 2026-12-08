@@ -1,0 +1,292 @@
+--- door.c.orig	2026-12-08 20:15:06.083663915 +0900
++++ door.c	2026-12-08 20:19:15.735365336 +0900
+@@ -27,12 +27,18 @@
+ /* ---- 키패드 관리자 메뉴 (LOCKED 상태 안에서만) ----
+  *  A → 관리자 PIN → 시각 설정: YYMMDDhhmm 또는 YYMMDDhhmmss 입력 후 #
+  *  B → 관리자 PIN → 기록 보기: # 또는 B = 이전(더 오래된) 기록, A = 다음(최근) 기록
++ *  C → 관리자 PIN → 사용자 출입 시간: IISSEE 6자리 후 #  (II = 사용자 번호, SS시부터 EE시 전까지)
++ *        010918# → ID1은 09:00~17:59만     012206# → ID1은 22:00~05:59만 (자정 넘김)
++ *        019900# → ID1 제한 없음 (SS = 99) 저장 후에도 메뉴에 남아 있어서 다른 사용자도 이어서 설정 가능
++ *        번호 2자리를 누르면 윗줄에 그 사용자의 지금 설정이 보임
+  *  * = 한 글자 지우기 (비어 있으면 나가기), D = 바로 나가기, 30초 동안 입력 없으면 자동으로 나감
+  *  메뉴에 있는 동안 지문 인증 결과는 무시 (문 안 열림) */
+ #define MENU_NONE        0
+ #define MENU_PIN         1      /* 관리자 PIN 입력 중 */
+ #define MENU_LOG         2
+ #define MENU_TIME        3
++#define MENU_HOURS       4
++#define HOURS_ANY_KEY    99     /* SS 자리에 99 = 시간 제한 없음 */
+ #define MENU_TIMEOUT_MS  30000UL
+ 
+ static const uint32_t lockout_ms[3] = { 30000UL, 60000UL, 120000UL };
+@@ -224,6 +230,72 @@
+     }
+ }
+ 
++/* 사용자 id의 출입 시간 설정을 한 줄로: "ID1 09-18"+tail, "ID1 any"+tail, "ID0 admin=any", "ID5 no user"
++ * (C 메뉴 윗줄과 저장 결과 문구가 같이 씀) */
++static void hours_text(char out[17], uint8_t id, const char *tail)
++{
++    User u;
++    unsigned n = id % 100u;                          /* %u 자리 수를 컴파일러에 알려 주려고 */
++
++    if (id >= USER_MAX || !user_read(id, &u)) snprintf(out, 17, "ID%u no user", n);
++    else if (u.role == ROLE_ADMIN)            snprintf(out, 17, "ID%u admin=any", n);
++    else if (u.start_hour == HOUR_ANY)        snprintf(out, 17, "ID%u any%s", n, tail);
++    else snprintf(out, 17, "ID%u %02u-%02u%s", n,
++                  (unsigned)(u.start_hour % 100u), (unsigned)(u.end_hour % 100u), tail);
++}
++
++/* C 메뉴: IISSEE 확인 후 저장. 저장해도 메뉴에 남음 (다른 사용자 이어서 설정) */
++static void hours_confirm(void)
++{
++    User    u;
++    uint8_t id, s, e;
++    char    t[17];
++
++    red_flash = 1;                                   /* 실패 표시 (성공이면 아래에서 끔) */
++    if (menu_len != 6) { show_msg("Need 6: IISSEE"); return; }
++    id = d2(menu_buf);
++    s  = d2(menu_buf + 2);
++    e  = d2(menu_buf + 4);
++    menu_len = 0;                                    /* 성공이든 실패든 입력은 비움 */
++    menu_buf[0] = '\0';
++
++    if (id >= USER_MAX || !user_read(id, &u) || u.role == ROLE_ADMIN) {
++        hours_text(t, id, "");                       /* "ID5 no user" / "ID0 admin=any" */
++        show_msg(t);
++        return;
++    }
++    if (s == HOURS_ANY_KEY) {
++        s = HOUR_ANY;                                /* 처음 만들 때와 같은 값 */
++        e = 0;
++    } else if (s > 23 || e > 23 || s == e) {
++        show_msg("Bad hours 0-23");
++        return;
++    }
++    u.start_hour = s;
++    u.end_hour   = e;
++    if (user_write(id, &u) != STORE_OK) { show_msg("Save failed"); return; }
++
++    red_flash = 0;
++    hours_text(t, id, " saved");                     /* "ID1 09-18 saved" */
++    show_msg(t);
++}
++
++/* C 메뉴 윗줄: 번호 2자리를 누르면 그 사용자의 지금 설정 */
++static void hours_line(char out[17])
++{
++    if (menu_len < 2) snprintf(out, 17, "IISSEE# 99=any");
++    else              hours_text(out, d2(menu_buf), " now");
++}
++
++/* C 메뉴 아랫줄: 입력한 숫자를 "ID01 09-18" 모양으로, 안 누른 자리는 _ */
++static void hours_input(char out[17])
++{
++    static const uint8_t pos[6] = { 2, 3, 5, 6, 8, 9 };
++    uint8_t i;
++    strcpy(out, "ID__ __-__ #");
++    for (i = 0; i < menu_len && i < 6; i++) out[pos[i]] = menu_buf[i];
++}
++
+ static void menu_key(char k)
+ {
+     uint8_t role = ROLE_USER;
+@@ -281,6 +353,19 @@
+         }
+         break;
+ 
++    case MENU_HOURS:
++        if (k >= '0' && k <= '9') {
++            if (menu_len < 6) { menu_buf[menu_len++] = k; menu_buf[menu_len] = '\0'; }
++            msg_until = 0;
++            red_flash = 0;
++        } else if (k == '*') {
++            if (menu_len) menu_buf[--menu_len] = '\0';
++            else          menu_exit();
++        } else if (k == '#') {
++            hours_confirm();
++        }
++        break;
++
+     default:
+         menu_exit();
+         break;
+@@ -311,8 +396,10 @@
+         menu_start(MENU_TIME);
+     } else if (k == 'B') {                /* 관리자: 기록 보기 */
+         menu_start(MENU_LOG);
++    } else if (k == 'C') {                /* 관리자: 사용자 출입 시간 */
++        menu_start(MENU_HOURS);
+     } else {
+-        /* 'C', 'D': 비어 있음 (파트 F) */
++        /* 'D': 비어 있음 (파트 F) */
+     }
+ }
+ 
+@@ -445,7 +532,9 @@
+         if (menu != MENU_NONE) {                         /* 관리자 메뉴 */
+             switch (menu) {
+             case MENU_PIN:
+-                snprintf(l0, sizeof l0, (menu_goal == MENU_TIME) ? "Admin PIN: Time" : "Admin PIN: Log");
++                snprintf(l0, sizeof l0, "%s", (menu_goal == MENU_TIME)  ? "Admin PIN: Time"  :
++                                              (menu_goal == MENU_HOURS) ? "Admin PIN: Hours" :
++                                                                          "Admin PIN: Log");
+                 for (i = 0; i < menu_len; i++) l1[i] = '*';
+                 l1[menu_len] = '\0';
+                 break;
+@@ -453,6 +542,10 @@
+                 snprintf(l0, sizeof l0, "%s", menu_l0);
+                 snprintf(l1, sizeof l1, "%s", menu_l1);
+                 break;
++            case MENU_HOURS:
++                hours_line(l0);
++                hours_input(l1);
++                break;
+             default:                                     /* MENU_TIME */
+                 snprintf(l0, sizeof l0, "YYMMDDhhmm(ss)#");
+                 snprintf(l1, sizeof l1, "%s", menu_buf);
+@@ -528,17 +621,20 @@
+ void door_report_fail(uint8_t method)
+ {
+     if (state == ST_LOCKED) auth_fail(method);
++    if (state != ST_LOCKED) menu_exit();          /* 5회째라 LOCKOUT이 됐으면 키패드 메뉴도 닫음 */
+ }
+ 
+ /* [파트 E 추가] 블루투스 원격 열기. bt.c가 관리자 PIN을 확인한 뒤 부른다.
+  *  - LOCKED 상태일 때만 동작 (LOCKOUT, 열리는 중/열림/닫히는 중이면 0 반환, 아무것도 안 함)
+  *  - 키패드·지문 성공과 같은 auth_success()를 그대로 써서
+  *    실패 횟수·잠금 단계 0으로 초기화, 기록(user_id, METHOD_BT, OK), LCD "Welcome! ID n"이 똑같이 됨
+- *  - 키패드 관리자 메뉴가 열려 있었으면 door_task()가 다음 루프에서 메뉴를 닫음 (기존 동작)
++ *  - 키패드 관리자 메뉴가 열려 있었으면 여기서 닫음
++ *    (door_task는 LOCKED일 때만 메뉴를 닫아서, 안 닫으면 문이 닫힌 뒤 메뉴 화면이 다시 나옴)
+  *  - 열렸으면 1, 아니면 0 */
+ uint8_t door_remote_open(uint8_t user_id)
+ {
+     if (state != ST_LOCKED) return 0;
++    menu_exit();
+     auth_success((int8_t)user_id, METHOD_BT);
+     return state == ST_OPENING;
+ }
+--- bt.c.orig	2026-12-08 20:15:06.082547927 +0900
++++ bt.c	2026-12-08 20:18:01.124988306 +0900
+@@ -8,7 +8,8 @@
+  *   HC-06 RXD → 2kΩ → GND              (5V × 2k/(1k+2k) ≈ 3.3V)
+  *   HC-06 VCC → 5V, GND → GND
+  *
+- *   주의: PE0/PE1은 ISP(PDI/PDO) 핀과 같다 → 구울 때는 HC-06 VCC를 빼고 굽기.
++ *   주의: PE0/PE1은 ISP(PDI/PDO) 핀과 같다 → 구울 때는 HC-06 TXD 선(→PE0)을 빼고 굽기.
++ *         (VCC만 빼면 HC-06 TXD가 PDI 선을 붙잡아서 굽기가 실패할 수 있음)
+  *         보드 내장 CP2102가 USART0에 물려 있으면 HC-06 TX와 충돌할 수 있음(확인 필요).
+  *
+  * ============================================================================
+@@ -40,12 +41,23 @@
+  *        → OK
+  *        → ERR,TIME      없는 날짜(2/30 등)거나 RTC 응답 없음
+  *
++ *   $HOURS,<id>,<PIN>            사용자 id의 출입 가능 시간 보기
++ *   $HOURS,<id>,<SS>,<EE>,<PIN>  SS시부터 EE시 "전까지"만 출입 허용 (0~23, 자정 넘김 OK: 22,6)
++ *   $HOURS,<id>,ANY,<PIN>        시간 제한 없애기
++ *        → HOURS,1,09,18             보기 결과 (ANY = 제한 없음, ADMIN = 관리자라 항상 허용)
++ *        → OK,HOURS,1,09,18          설정 완료 (EEPROM 저장 → 전원 꺼도 유지)
++ *        → ERR,USER      없는 사용자 번호
++ *        → ERR,ADMIN     관리자는 시간 제한이 적용되지 않으므로 설정 안 함
++ *        → ERR,FMT       id 0~15 아님, 시각 0~23 아님, SS == EE
++ *        예) $HOURS,1,9,18,4567  → ID1은 09:00~17:59에만 열림
++ *        시각을 맞추지 않은 상태(RTC NOT SET)에서는 시간 제한 있는 사용자는 거부됨 (RTC_FAIL_ALLOW)
++ *
+  *   공통 오류
+  *        → ERR,CMD       모르는 명령
+  *        → ERR,FMT       형식이 틀림 (필드 수, 숫자 아님, 줄이 너무 김)
+- *        → ERR,PIN / ERR,AUTH / ERR,LOCKOUT   ($LOG, $TIME도 $OPEN과 같은 규칙)
++ *        → ERR,PIN / ERR,AUTH / ERR,LOCKOUT   ($LOG, $TIME, $HOURS도 $OPEN과 같은 규칙)
+  *
+- *   PIN이 들어가는 명령($OPEN/$LOG/$TIME)에서 PIN이 틀리면:
++ *   PIN이 들어가는 명령($OPEN/$LOG/$TIME/$HOURS)에서 PIN이 틀리면:
+  *     - 문이 LOCKED일 때   → 키패드·지문과 같은 실패 횟수에 더함 + 기록(BT, FAIL)
+  *     - 문이 열려 있는 동안 → 기록(BT, FAIL)만 남김 (키패드도 이때는 횟수 안 셈)
+  *
+@@ -225,6 +237,15 @@
+     return 1;
+ }
+ 
++/* 1~2자리 숫자 "7" 또는 "07" → 7 (성공 1) */
++static uint8_t num2(const char *s, uint8_t *v)
++{
++    if (s[0] < '0' || s[0] > '9') return 0;
++    if (s[1] == '\0') { *v = (uint8_t)(s[0] - '0'); return 1; }
++    if (s[2] != '\0') return 0;
++    return dig2(s, v);
++}
++
+ /* 1~3자리 양의 정수. 숫자 아니거나 0이거나 너무 길면 0 반환 */
+ static uint16_t parse_n(const char *s)
+ {
+@@ -280,7 +301,7 @@
+     tx_line("ERR,PIN");
+ }
+ 
+-/* $LOG, $TIME용 관리자 확인. 통과하면 1, 아니면 오류 응답까지 보내고 0
++/* $LOG, $TIME, $HOURS용 관리자 확인. 통과하면 1, 아니면 오류 응답까지 보내고 0
+  *  LOCKOUT 중에는 PIN을 아예 확인하지 않음 (키패드도 잠금 중엔 입력을 무시) */
+ static uint8_t admin_ok(const char *pin)
+ {
+@@ -427,16 +448,56 @@
+     tx_line("OK");
+ }
+ 
++/* $HOURS,<id>,<PIN> / $HOURS,<id>,ANY,<PIN> / $HOURS,<id>,<SS>,<EE>,<PIN> */
++static void cmd_hours(char *f[], uint8_t n)
++{
++    User    u;
++    uint8_t id, s = HOUR_ANY, e = 0;
++    char    r[REPLY_MAX];
++
++    /* ① 형식 검사 먼저 (PIN 확인 전) → 오타로 실패 횟수가 늘지 않게 */
++    if (n < 3 || n > 5 || !num2(f[1], &id) || id >= USER_MAX) { tx_line("ERR,FMT"); return; }
++    if (n == 4 && strcmp(f[2], "ANY") && strcmp(f[2], "any")) { tx_line("ERR,FMT"); return; }
++    if (n == 5 && (!num2(f[2], &s) || !num2(f[3], &e) || s > 23 || e > 23 || s == e)) {
++        tx_line("ERR,FMT");               /* SS == EE면 한 시간도 안 열리므로 막음 */
++        return;
++    }
++
++    /* ② 관리자 확인 (PIN은 항상 마지막 필드) */
++    if (!admin_ok(f[n - 1])) return;
++
++    /* ③ 대상 사용자 */
++    if (!user_read(id, &u)) { tx_line("ERR,USER"); return; }
++
++    if (n > 3) {                          /* 설정 / 해제 */
++        if (u.role == ROLE_ADMIN) { tx_line("ERR,ADMIN"); return; }
++        u.start_hour = s;                 /* ANY면 HOUR_ANY, 0 (처음 만들 때와 같은 값) */
++        u.end_hour   = e;
++        if (user_write(id, &u) != STORE_OK) { tx_line("ERR,SAVE"); return; }
++    }
++
++    /* ④ 응답: 지금 저장된 값 */
++    if (u.role == ROLE_ADMIN)
++        snprintf(r, sizeof r, "HOURS,%u,ADMIN", (unsigned)id);
++    else if (u.start_hour == HOUR_ANY)
++        snprintf(r, sizeof r, "%sHOURS,%u,ANY", (n > 3) ? "OK," : "", (unsigned)id);
++    else
++        snprintf(r, sizeof r, "%sHOURS,%u,%02u,%02u", (n > 3) ? "OK," : "",
++                 (unsigned)id, (unsigned)u.start_hour, (unsigned)u.end_hour);
++    tx_line(r);
++}
++
+ /* 완성된 한 줄을 명령별로 나눠 보냄 */
+ static void handle(char *s)
+ {
+-    char   *f[4];
+-    uint8_t n = split(s, f, 4);           /* 필드는 최대 3개면 충분, 4개째가 생기면 형식 오류 */
++    char   *f[6];
++    uint8_t n = split(s, f, 6);           /* 필드는 최대 5개($HOURS 설정), 6개째가 생기면 형식 오류 */
+ 
+     if      (!strcmp(f[0], "$OPEN"))   cmd_open(f, n);
+     else if (!strcmp(f[0], "$STATUS")) cmd_status(n);
+     else if (!strcmp(f[0], "$LOG"))    cmd_log(f, n);
+     else if (!strcmp(f[0], "$TIME"))   cmd_time(f, n);
++    else if (!strcmp(f[0], "$HOURS"))  cmd_hours(f, n);
+     else                               tx_line("ERR,CMD");
+ }
+ 
